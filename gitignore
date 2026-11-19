@@ -1,0 +1,14 @@
+# ความลับ ห้ามอัปโหลดขึ้น GitHub
+.env
+
+# ฐานข้อมูลคะแนนของผู้เล่น
+scores.db
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Editor
+.vscode/
