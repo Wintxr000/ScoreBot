@@ -6,9 +6,16 @@ Discord Score Bot v2
 - แต่ละกิจกรรมอยู่ในหมวด (category) ดูอันดับแยกหมวดได้
 - สัปดาห์เริ่มวันจันทร์ 00:00 เวลาไทย
 """
+import asyncio
 import csv
 import io
+import json
+import shutil
+import signal
 import sqlite3
+import tempfile
+import time
+import urllib.request
 from datetime import datetime, timedelta, timezone, time as dtime
 from typing import Optional
 
@@ -27,12 +34,99 @@ GUILD_ID = os.environ.get("GUILD_ID")
 MAX_SUBMISSIONS_PER_DAY = int(os.environ.get("MAX_SUBMISSIONS_PER_DAY", "0"))  # 0 = ไม่จำกัด
 SUBMIT_COOLDOWN_SECONDS = int(os.environ.get("SUBMIT_COOLDOWN_SECONDS", "30"))
 
+# --- ที่เก็บฐานข้อมูล + ระบบสำรองข้อมูลไว้ใน Discord -------------------------------
+# DB_PATH            : ตำแหน่งไฟล์ฐานข้อมูล (ไม่ตั้ง = scores.db ข้างๆ bot.py)
+#                      ถ้าใช้ Render Persistent Disk ให้ตั้งเป็น เช่น /var/data/scores.db
+# BACKUP_CHANNEL_ID  : ห้อง Discord (ส่วนตัว) ที่ใช้เก็บไฟล์สำรอง ถ้าตั้งไว้ บอทจะ
+#                      - ตอนเริ่ม: ดึงไฟล์สำรองล่าสุดมาเขียนทับ DB_PATH
+#                      - ตอนทำงาน: อัปโหลดไฟล์สำรองใหม่ทุก BACKUP_INTERVAL_MINUTES นาที (เมื่อมีข้อมูลเปลี่ยน)
+#                      - ตอนปิดบอท: สำรองครั้งสุดท้ายก่อนปิด
+DB_PATH = os.path.abspath(os.environ.get("DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "scores.db"))
+BACKUP_CHANNEL_ID = int(os.environ["BACKUP_CHANNEL_ID"]) if os.environ.get("BACKUP_CHANNEL_ID") else None
+BACKUP_INTERVAL_MINUTES = max(1, int(os.environ.get("BACKUP_INTERVAL_MINUTES", "5")))
+BACKUP_KEEP = max(1, int(os.environ.get("BACKUP_KEEP", "5")))  # เก็บไฟล์สำรองย้อนหลังกี่ไฟล์
+BACKUP_FILENAME = "scores_backup.db"
+DISCORD_API = "https://discord.com/api/v10"
+HTTP_UA = "DiscordBot (score-bot-backup, 1.0)"
+
 TZ = timezone(timedelta(hours=7))  # เวลาไทย
 DEFAULT_CATEGORY = "ทั่วไป"
 ADJUST_CATEGORY = "ปรับโดยแอดมิน"
 
 # ---------------------------------------------------------------- Database
-db = sqlite3.connect("scores.db")
+
+
+def _http_json(url: str):
+    req = urllib.request.Request(url, headers={"Authorization": f"Bot {TOKEN}", "User-Agent": HTTP_UA})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def restore_from_discord() -> bool:
+    """ดึงไฟล์สำรองล่าสุดจากห้องสำรองมาเขียนทับ DB_PATH
+    คืน True = กู้คืนแล้ว, False = ยังไม่มีไฟล์สำรองในห้อง (ใช้ไฟล์ในเครื่องต่อ)
+    โยน error ถ้าติดต่อ Discord ไม่ได้ (กันไม่ให้เริ่มด้วยฐานข้อมูลว่างแล้วไปทับไฟล์สำรองดีๆ)"""
+    me = _http_json(f"{DISCORD_API}/users/@me")
+    msgs = _http_json(f"{DISCORD_API}/channels/{BACKUP_CHANNEL_ID}/messages?limit=50")  # ใหม่ -> เก่า
+    att = next(
+        (
+            a
+            for m in msgs
+            if m["author"]["id"] == me["id"]
+            for a in m.get("attachments", [])
+            if a["filename"] == BACKUP_FILENAME
+        ),
+        None,
+    )
+    if att is None:
+        return False
+
+    fd, tmp = tempfile.mkstemp(suffix=".db", dir=os.path.dirname(DB_PATH))
+    os.close(fd)
+    try:
+        req = urllib.request.Request(att["url"], headers={"User-Agent": HTTP_UA})
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f)
+        chk = sqlite3.connect(tmp)
+        try:
+            if chk.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise RuntimeError("ไฟล์สำรองเสียหาย")
+        finally:
+            chk.close()
+        if os.path.exists(DB_PATH):
+            shutil.copy2(DB_PATH, DB_PATH + ".pre-restore")  # เก็บไฟล์เดิมไว้เผื่อต้องย้อนกลับ
+        for ext in ("-journal", "-wal", "-shm"):
+            if os.path.exists(DB_PATH + ext):
+                os.remove(DB_PATH + ext)
+        os.replace(tmp, DB_PATH)
+        return True
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def restore_with_retry() -> bool:
+    for attempt in range(1, 4):
+        try:
+            return restore_from_discord()
+        except Exception as e:
+            print(f"[restore] ครั้งที่ {attempt} ล้มเหลว: {e!r}")
+            if attempt == 3:
+                raise RuntimeError(
+                    "ดึงไฟล์สำรองจาก Discord ไม่สำเร็จ ตรวจ BACKUP_CHANNEL_ID และสิทธิ์ของบอท "
+                    "(ดู/อ่านประวัติ/ส่งไฟล์) — หยุดเริ่มบอทเพื่อไม่ให้ข้อมูลหาย"
+                ) from e
+            time.sleep(3 * attempt)
+
+
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+DB_RESTORED = False
+if BACKUP_CHANNEL_ID:
+    DB_RESTORED = restore_with_retry()
+    print("[restore] กู้ข้อมูลจากไฟล์สำรองใน Discord แล้ว" if DB_RESTORED else "[restore] ยังไม่มีไฟล์สำรองในห้อง ใช้ไฟล์ในเครื่อง")
+print(f"[db] ใช้ฐานข้อมูลที่ {DB_PATH}")
+
+db = sqlite3.connect(DB_PATH)
 db.row_factory = sqlite3.Row
 db.executescript(
     """
@@ -258,6 +352,14 @@ class ScoreBot(commands.Bot):
         self.add_view(ReviewView())
         if not daily_leaderboard.is_running():
             daily_leaderboard.start()
+        if BACKUP_CHANNEL_ID and not backup_loop.is_running():
+            backup_loop.start()
+        try:  # Render ส่ง SIGTERM ตอนรีสตาร์ท/ดีพลอย -> ปิดอย่างเรียบร้อยเพื่อสำรองข้อมูลก่อน
+            asyncio.get_running_loop().add_signal_handler(
+                signal.SIGTERM, lambda: asyncio.ensure_future(self.close())
+            )
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass  # เช่น Windows
         if GUILD_ID:
             guild = discord.Object(id=int(GUILD_ID))
             self.tree.copy_global_to(guild=guild)
@@ -266,6 +368,18 @@ class ScoreBot(commands.Bot):
             await self.tree.sync()
 
 
+    async def close(self):
+        global _final_backup_done
+        if BACKUP_CHANNEL_ID and not _final_backup_done:
+            _final_backup_done = True
+            try:
+                print(f"[backup] ก่อนปิด: {await asyncio.wait_for(backup_db(), timeout=20)}")
+            except Exception as e:
+                print(f"[backup] ก่อนปิดล้มเหลว: {e!r}")
+        await super().close()
+
+
+_final_backup_done = False
 bot = ScoreBot()
 
 
@@ -337,6 +451,65 @@ async def daily_leaderboard():
 
 @daily_leaderboard.before_loop
 async def _before_daily_leaderboard():
+    await bot.wait_until_ready()
+
+
+# ---------------------------------------------------------------- สำรองฐานข้อมูลขึ้น Discord
+_last_backup_changes = 0 if DB_RESTORED else -1  # -1 = ยังไม่เคยสำรองเลย -> สำรองทันทีรอบแรก
+
+
+async def backup_db(force: bool = False) -> str:
+    """อัปโหลดสำเนาฐานข้อมูลขึ้นห้องสำรอง (ข้ามถ้าไม่มีอะไรเปลี่ยน) และลบไฟล์สำรองเก่าเกิน BACKUP_KEEP"""
+    global _last_backup_changes
+    if not BACKUP_CHANNEL_ID:
+        return "ไม่ได้ตั้ง BACKUP_CHANNEL_ID"
+    changes = db.total_changes
+    if not force and changes == _last_backup_changes:
+        return "ไม่มีข้อมูลเปลี่ยน ข้ามการสำรอง"
+
+    fd, tmp = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    try:
+        dst = sqlite3.connect(tmp)
+        try:
+            db.backup(dst)  # สำเนาที่สอดคล้องกัน แม้กำลังเขียนข้อมูลอยู่
+        finally:
+            dst.close()
+        if os.path.getsize(tmp) > 9 * 1024 * 1024:
+            return "ไฟล์ใหญ่เกินลิมิตอัปโหลดของ Discord"
+        channel = bot.get_channel(BACKUP_CHANNEL_ID) or await bot.fetch_channel(BACKUP_CHANNEL_ID)
+        await channel.send(
+            content=f"💾 สำรองข้อมูล {datetime.now(TZ):%d/%m/%Y %H:%M} น.",
+            file=discord.File(tmp, filename=BACKUP_FILENAME),
+        )
+        _last_backup_changes = changes
+    finally:
+        os.remove(tmp)
+
+    # ลบไฟล์สำรองเก่า เหลือแค่ BACKUP_KEEP ไฟล์ล่าสุด
+    mine = [
+        m
+        async for m in channel.history(limit=100)
+        if m.author.id == bot.user.id and any(a.filename == BACKUP_FILENAME for a in m.attachments)
+    ]
+    for old in mine[BACKUP_KEEP:]:
+        try:
+            await old.delete()
+        except discord.HTTPException:
+            pass
+    return "สำรองข้อมูลแล้ว"
+
+
+@tasks.loop(minutes=BACKUP_INTERVAL_MINUTES)
+async def backup_loop():
+    try:
+        print(f"[backup] {await backup_db()}")
+    except Exception as e:  # กัน loop หยุดทำงาน
+        print(f"[backup] error: {e!r}")
+
+
+@backup_loop.before_loop
+async def _before_backup_loop():
     await bot.wait_until_ready()
 
 

@@ -3,6 +3,8 @@
 
 # ฐานข้อมูลคะแนนของผู้เล่น
 scores.db
+scores.db-journal
+*.pre-restore
 
 # Python
 .venv/
