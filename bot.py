@@ -5,10 +5,6 @@ Discord Score Bot v2
 - ไม่ต้องรีเซ็ต: เก็บประวัติทั้งหมด แล้วดูอันดับ "สัปดาห์นี้ / สัปดาห์ที่แล้ว / สะสมทั้งหมด" ได้
 - แต่ละกิจกรรมอยู่ในหมวด (category) ดูอันดับแยกหมวดได้
 - สัปดาห์เริ่มวันจันทร์ 00:00 เวลาไทย
-- ทุกวัน 23:30 บอทอัปเดตตารางคะแนน (สัปดาห์นี้ + ALL TIME HIGH ของทุกคนที่มีคะแนน)
-- ทุกวันจันทร์ 00:00 คะแนนสัปดาห์เริ่มนับใหม่ และสรุปสัปดาห์ที่แล้วลงห้องอันดับ
-  (คะแนนทั้งหมดยังอยู่ในตาราง ALL TIME HIGH)
-- สมาชิกที่ได้รับยศใดๆ จะถูก register เข้าระบบอัตโนมัติ (ต้องเปิด Server Members Intent)
 """
 import asyncio
 import csv
@@ -54,7 +50,6 @@ DISCORD_API = "https://discord.com/api/v10"
 HTTP_UA = "DiscordBot (score-bot-backup, 1.0)"
 
 TZ = timezone(timedelta(hours=7))  # เวลาไทย
-ALL_TIME_TITLE = "ALL TIME HIGH"  # ชื่อหัวข้อตารางคะแนนสะสมทั้งหมด (แก้ตรงนี้ที่เดียว)
 DEFAULT_CATEGORY = "ทั่วไป"
 ADJUST_CATEGORY = "ปรับโดยแอดมิน"
 
@@ -225,7 +220,7 @@ def period_range(period: str):
 def period_label(period: str) -> str:
     wb = week_bounds(period)
     if not wb:
-        return ALL_TIME_TITLE
+        return "สะสมทั้งหมด"
     name = "สัปดาห์นี้" if period == "week" else "สัปดาห์ที่แล้ว"
     return f"{name} ({wb[0]:%d/%m} – {(wb[1] - timedelta(days=1)):%d/%m})"
 
@@ -233,7 +228,7 @@ def period_label(period: str) -> str:
 PERIOD_CHOICES = [
     app_commands.Choice(name="สัปดาห์นี้", value="week"),
     app_commands.Choice(name="สัปดาห์ที่แล้ว", value="lastweek"),
-    app_commands.Choice(name=f"{ALL_TIME_TITLE} (สะสมทั้งหมด)", value="all"),
+    app_commands.Choice(name="สะสมทั้งหมด", value="all"),
 ]
 
 
@@ -351,16 +346,12 @@ class ReviewView(discord.ui.View):
 # ---------------------------------------------------------------- Bot
 class ScoreBot(commands.Bot):
     def __init__(self):
-        intents = discord.Intents.default()
-        intents.members = True  # ต้องเปิด "Server Members Intent" ใน Developer Portal ด้วย (ใช้จับตอนสมาชิกได้ยศ)
-        super().__init__(command_prefix="!", intents=intents)
+        super().__init__(command_prefix="!", intents=discord.Intents.default())
 
     async def setup_hook(self):
         self.add_view(ReviewView())
         if not daily_leaderboard.is_running():
             daily_leaderboard.start()
-        if not weekly_reset.is_running():
-            weekly_reset.start()
         if BACKUP_CHANNEL_ID and not backup_loop.is_running():
             backup_loop.start()
         try:  # Render ส่ง SIGTERM ตอนรีสตาร์ท/ดีพลอย -> ปิดอย่างเรียบร้อยเพื่อสำรองข้อมูลก่อน
@@ -397,156 +388,57 @@ async def on_ready():
     print(f"Logged in as {bot.user} ({bot.user.id})")
 
 
-@bot.event
-async def on_member_update(before: discord.Member, after: discord.Member):
-    """สมาชิกได้รับยศใดก็ตาม -> register เข้าระบบทันที"""
-    if after.bot:
-        return
-    gained = set(after.roles) - set(before.roles)
-    if not gained:
-        return
-    cur = db.execute("INSERT OR IGNORE INTO players (user_id) VALUES (?)", (after.id,))
-    db.commit()
-    if cur.rowcount:
-        names = ", ".join(r.name for r in gained)
-        print(f"[auto-register] {after} ({after.id}) ได้ยศ {names} -> ลงชื่อให้อัตโนมัติ")
-        try:
-            await after.send(f"✅ คุณได้รับยศ **{names}** ระบบลงชื่อเข้าร่วมกิจกรรมให้อัตโนมัติแล้ว ส่งคะแนนได้ด้วย /submit")
-        except discord.HTTPException:
-            pass  # ปิด DM ไว้ ไม่เป็นไร
-
-
 # ---------------------------------------------------------------- อัปเดตอันดับอัตโนมัติ
-MEDALS = ["🥇", "🥈", "🥉"]
-
-
 def _board_lines(rows) -> str:
+    medals = ["🥇", "🥈", "🥉"]
     lines = []
     for i, r in enumerate(rows):
-        mark = MEDALS[i] if i < 3 else "`" + str(i + 1) + ".`"
+        mark = medals[i] if i < 3 else "`" + str(i + 1) + ".`"
         lines.append(f"{mark} <@{r['user_id']}> — **{fmt(r['total'])}**")
     return "\n".join(lines) or "ยังไม่มีคะแนน"
 
 
-def _rank_embeds(title: str, rows, colour) -> list:
-    """สร้างตารางอันดับของ 'ทุกคน' โดยแบ่งเป็นหลาย embed อัตโนมัติถ้ายาวเกินลิมิตของ Discord"""
-    if not rows:
-        return [discord.Embed(title=title, description="ยังไม่มีคะแนน", colour=colour)]
-    pages, buf, size = [], [], 0
-    for i, r in enumerate(rows):
-        mark = MEDALS[i] if i < 3 else "`" + str(i + 1) + ".`"
-        line = f"{mark} <@{r['user_id']}> — **{fmt(r['total'])}**"
-        if buf and size + len(line) + 1 > 3800:
-            pages.append(buf)
-            buf, size = [], 0
-        buf.append(line)
-        size += len(line) + 1
-    pages.append(buf)
-    return [
-        discord.Embed(
-            title=title if n == 0 else f"{title} (ต่อ {n + 1})",
-            description="\n".join(page_lines),
-            colour=colour,
-        )
-        for n, page_lines in enumerate(pages)
-    ]
-
-
-def group_embeds(embeds: list, max_chars: int = 5500, max_count: int = 10) -> list:
-    """จัด embed เป็นกลุ่มต่อ 1 ข้อความ (Discord จำกัด 10 embed และรวมไม่เกิน 6000 ตัวอักษรต่อข้อความ)"""
-    groups, cur, size = [], [], 0
-    for e in embeds:
-        n = len(e)
-        if cur and (size + n > max_chars or len(cur) >= max_count):
-            groups.append(cur)
-            cur, size = [], 0
-        cur.append(e)
-        size += n
-    if cur:
-        groups.append(cur)
-    return groups
-
-
-def build_board_embeds() -> list:
+def build_board_embed() -> discord.Embed:
     now = datetime.now(TZ)
-    embeds = _rank_embeds(f"📅 {period_label('week')}", ranking("week"), discord.Colour.gold())
-    embeds += _rank_embeds(f"🏆 {ALL_TIME_TITLE}", ranking("all"), discord.Colour.purple())
-
+    embed = discord.Embed(title="🏆 อันดับคะแนน", colour=discord.Colour.gold())
+    embed.add_field(name=f"📅 {period_label('week')}", value=_board_lines(ranking("week", limit=10)), inline=False)
+    embed.add_field(name="📈 สะสมทั้งหมด", value=_board_lines(ranking("all", limit=10)), inline=False)
     cats = [r["category"] for r in db.execute("SELECT DISTINCT category FROM activities ORDER BY category LIMIT 8")]
-    cat_embed = discord.Embed(title="📂 แยกหมวด (สัปดาห์นี้ Top 3)", colour=discord.Colour.blurple())
     for c in cats:
         rows = ranking("week", c, limit=3)
         if rows:
-            cat_embed.add_field(name=f"📂 {c}", value=_board_lines(rows), inline=True)
-    if cat_embed.fields:
-        embeds.append(cat_embed)
-
-    embeds[-1].set_footer(
-        text=f"อัปเดตล่าสุด {now:%d/%m/%Y %H:%M} น. · อัปเดตอัตโนมัติทุกวัน 23:30 น. · "
-        f"คะแนนสัปดาห์รีเซ็ตทุกวันจันทร์ 00:00 น."
-    )
-    return embeds
-
-
-# เก็บ id ข้อความอันดับเป็นรายการ (ตารางยาวจะถูกแบ่งเป็นหลายข้อความ) เข้ากันได้กับค่าเดิม leaderboard_message_id
-def _load_board_ids() -> list:
-    raw = get_setting("leaderboard_message_ids")
-    if raw:
-        try:
-            return [int(x) for x in json.loads(raw)]
-        except (ValueError, TypeError):
-            return []
-    old = get_setting("leaderboard_message_id")
-    return [int(old)] if old else []
-
-
-def _save_board_ids(ids: list) -> None:
-    set_setting("leaderboard_message_ids", json.dumps(ids))
-    del_setting("leaderboard_message_id")
-
-
-async def _get_board_channel():
-    ch_id = get_setting("leaderboard_channel_id")
-    if not ch_id:
-        return None
-    return bot.get_channel(int(ch_id)) or await bot.fetch_channel(int(ch_id))
+            embed.add_field(name=f"📂 {c} (สัปดาห์นี้ Top 3)", value=_board_lines(rows), inline=True)
+    embed.set_footer(text=f"อัปเดตล่าสุด {now:%d/%m/%Y %H:%M} น. · อัปเดตอัตโนมัติทุกวัน 23:30 น.")
+    return embed
 
 
 async def update_leaderboard_message() -> str:
     """อัปเดต (แก้ไขข้อความเดิม) หรือโพสต์ข้อความอันดับ คืนข้อความสถานะ"""
-    if not get_setting("leaderboard_channel_id"):
+    ch_id = get_setting("leaderboard_channel_id")
+    if not ch_id:
         return "ยังไม่ได้ตั้งห้องอันดับ"
     try:
-        channel = await _get_board_channel()
+        channel = bot.get_channel(int(ch_id)) or await bot.fetch_channel(int(ch_id))
     except discord.HTTPException:
         return "เข้าห้องนี้ไม่ได้ ตรวจสิทธิ์ของบอท"
 
-    groups = group_embeds(build_board_embeds())
-    old_ids = _load_board_ids()
-    new_ids = []
-    try:
-        for i, embeds in enumerate(groups):
-            msg = None
-            if i < len(old_ids):
-                try:
-                    msg = await channel.fetch_message(old_ids[i])
-                    await msg.edit(embeds=embeds)
-                except discord.NotFound:
-                    msg = None  # ข้อความถูกลบ -> โพสต์ใหม่
-            if msg is None:
-                msg = await channel.send(embeds=embeds)
-            new_ids.append(msg.id)
-    except discord.HTTPException as e:
-        _save_board_ids(new_ids + old_ids[len(new_ids):])
-        return f"อัปเดตไม่สำเร็จ (บอทอาจไม่มีสิทธิ์ในห้องนี้): {e}"
-
-    for extra in old_ids[len(groups):]:  # ตารางสั้นลง -> ลบข้อความส่วนเกิน
+    embed = build_board_embed()
+    msg_id = get_setting("leaderboard_message_id")
+    if msg_id:
         try:
-            await (await channel.fetch_message(extra)).delete()
-        except discord.HTTPException:
-            pass
-    _save_board_ids(new_ids)
-    return "อัปเดตตารางคะแนนแล้ว"
+            msg = await channel.fetch_message(int(msg_id))
+            await msg.edit(embed=embed)
+            return "อัปเดตข้อความเดิมแล้ว"
+        except discord.NotFound:
+            pass  # ข้อความถูกลบ -> โพสต์ใหม่ด้านล่าง
+        except discord.HTTPException as e:
+            return f"อัปเดตไม่สำเร็จ: {e}"
+    try:
+        msg = await channel.send(embed=embed)
+    except discord.HTTPException as e:
+        return f"โพสต์ไม่สำเร็จ (บอทอาจไม่มีสิทธิ์ในห้องนี้): {e}"
+    set_setting("leaderboard_message_id", msg.id)
+    return "โพสต์ข้อความใหม่แล้ว"
 
 
 @tasks.loop(time=dtime(hour=23, minute=30, tzinfo=TZ))
@@ -560,50 +452,6 @@ async def daily_leaderboard():
 @daily_leaderboard.before_loop
 async def _before_daily_leaderboard():
     await bot.wait_until_ready()
-
-
-# ---------------------------------------------------------------- รีเซ็ตคะแนนสัปดาห์ทุกวันจันทร์ 00:00
-# คะแนนสัปดาห์คำนวณจากช่วงเวลา (จันทร์ 00:00 – อาทิตย์) จึงเริ่มนับใหม่เองทุกวันจันทร์
-# ส่วนคะแนนทั้งหมดอยู่ในตาราง ALL TIME HIGH เสมอ งานนี้ทำหน้าที่ "ประกาศสรุปสัปดาห์ที่แล้ว + รีเฟรชตาราง"
-async def run_weekly_reset() -> None:
-    this_monday = week_bounds("week")[0].strftime("%Y-%m-%d")
-    last = get_setting("last_weekly_reset")
-    if last == this_monday:
-        return  # สัปดาห์นี้ทำไปแล้ว (กันซ้ำ)
-    set_setting("last_weekly_reset", this_monday)
-    if last is None:
-        return  # เริ่มใช้ครั้งแรก แค่จดวันที่ ยังไม่ต้องประกาศ
-
-    if not get_setting("leaderboard_channel_id"):
-        return
-    try:
-        channel = await _get_board_channel()
-        rows = ranking("lastweek")
-        if rows:
-            embeds = _rank_embeds(f"🗓️ สรุปคะแนน {period_label('lastweek')}", rows, discord.Colour.green())
-            embeds[-1].set_footer(text=f"คะแนนสัปดาห์เริ่มนับใหม่แล้ว · คะแนนทั้งหมดอยู่ในตาราง {ALL_TIME_TITLE}")
-            for g in group_embeds(embeds):
-                await channel.send(embeds=g)
-        print(f"[weekly] {await update_leaderboard_message()}")
-    except Exception as e:
-        print(f"[weekly] error: {e!r}")
-
-
-@tasks.loop(time=dtime(hour=0, minute=0, tzinfo=TZ))
-async def weekly_reset():
-    try:
-        await run_weekly_reset()
-    except Exception as e:
-        print(f"[weekly] error: {e!r}")
-
-
-@weekly_reset.before_loop
-async def _before_weekly_reset():
-    await bot.wait_until_ready()
-    try:  # ถ้าบอทหลับ/ปิดอยู่ตอนจันทร์ 00:00 ให้ทำย้อนหลังตอนเปิดบอท
-        await run_weekly_reset()
-    except Exception as e:
-        print(f"[weekly] catch-up error: {e!r}")
 
 
 # ---------------------------------------------------------------- สำรองฐานข้อมูลขึ้น Discord
@@ -1187,7 +1035,6 @@ async def leaderboard_channel(interaction: discord.Interaction, channel: discord
     await interaction.response.defer(ephemeral=True)
     set_setting("leaderboard_channel_id", channel.id)
     del_setting("leaderboard_message_id")
-    del_setting("leaderboard_message_ids")
     status = await update_leaderboard_message()
     await interaction.followup.send(
         f"ตั้งห้องอันดับเป็น {channel.mention} แล้ว ({status})\n"
@@ -1208,7 +1055,6 @@ async def leaderboard_refresh(interaction: discord.Interaction):
 async def leaderboard_off(interaction: discord.Interaction):
     del_setting("leaderboard_channel_id")
     del_setting("leaderboard_message_id")
-    del_setting("leaderboard_message_ids")
     await interaction.response.send_message(
         "ปิดการอัปเดตอัตโนมัติแล้ว (ข้อความเดิมในห้องยังอยู่ ลบเองได้)", ephemeral=True
     )
