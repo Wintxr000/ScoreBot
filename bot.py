@@ -33,6 +33,9 @@ REVIEW_CHANNEL_ID = int(os.environ["REVIEW_CHANNEL_ID"])
 GUILD_ID = os.environ.get("GUILD_ID")
 MAX_SUBMISSIONS_PER_DAY = int(os.environ.get("MAX_SUBMISSIONS_PER_DAY", "0"))  # 0 = ไม่จำกัด
 SUBMIT_COOLDOWN_SECONDS = int(os.environ.get("SUBMIT_COOLDOWN_SECONDS", "30"))
+# ห้องที่บอทอัปเดตอันดับอัตโนมัติทุกวัน 23:30 น. (ตั้งไว้แล้วไม่ต้องพิมพ์คำสั่งอะไรเลย)
+# ถ้าแอดมินใช้ /admin leaderboard_channel ตั้งห้องไว้ จะใช้ห้องนั้นแทนค่านี้
+LEADERBOARD_CHANNEL_ID = int(os.environ["LEADERBOARD_CHANNEL_ID"]) if os.environ.get("LEADERBOARD_CHANNEL_ID") else None
 
 # --- ที่เก็บฐานข้อมูล + ระบบสำรองข้อมูลไว้ใน Discord -------------------------------
 # DB_PATH            : ตำแหน่งไฟล์ฐานข้อมูล (ไม่ตั้ง = scores.db ข้างๆ bot.py)
@@ -220,7 +223,7 @@ def period_range(period: str):
 def period_label(period: str) -> str:
     wb = week_bounds(period)
     if not wb:
-        return "สะสมทั้งหมด"
+        return "คะแนน ALL TIME HIGH"
     name = "สัปดาห์นี้" if period == "week" else "สัปดาห์ที่แล้ว"
     return f"{name} ({wb[0]:%d/%m} – {(wb[1] - timedelta(days=1)):%d/%m})"
 
@@ -228,7 +231,7 @@ def period_label(period: str) -> str:
 PERIOD_CHOICES = [
     app_commands.Choice(name="สัปดาห์นี้", value="week"),
     app_commands.Choice(name="สัปดาห์ที่แล้ว", value="lastweek"),
-    app_commands.Choice(name="สะสมทั้งหมด", value="all"),
+    app_commands.Choice(name="คะแนน ALL TIME HIGH", value="all"),
 ]
 
 
@@ -326,7 +329,7 @@ class ReviewView(discord.ui.View):
                     f"✅ รายการ #{row['id']} ({row['activity']} x{row['amount']}) "
                     f"ได้รับอนุมัติ +{fmt(row['points'])} คะแนน\n"
                     f"สัปดาห์นี้ {fmt(user_total(row['user_id'], 'week'))} | "
-                    f"สะสม {fmt(user_total(row['user_id']))}"
+                    f"คะแนน ALL TIME HIGH {fmt(user_total(row['user_id']))}"
                 )
             else:
                 msg = f"❌ รายการ #{row['id']} ({row['activity']} x{row['amount']}) ไม่ได้รับอนุมัติ"
@@ -402,7 +405,7 @@ def build_board_embed() -> discord.Embed:
     now = datetime.now(TZ)
     embed = discord.Embed(title="🏆 อันดับคะแนน", colour=discord.Colour.gold())
     embed.add_field(name=f"📅 {period_label('week')}", value=_board_lines(ranking("week", limit=10)), inline=False)
-    embed.add_field(name="📈 สะสมทั้งหมด", value=_board_lines(ranking("all", limit=10)), inline=False)
+    embed.add_field(name="📈 คะแนน ALL TIME HIGH", value=_board_lines(ranking("all", limit=10)), inline=False)
     cats = [r["category"] for r in db.execute("SELECT DISTINCT category FROM activities ORDER BY category LIMIT 8")]
     for c in cats:
         rows = ranking("week", c, limit=3)
@@ -412,11 +415,22 @@ def build_board_embed() -> discord.Embed:
     return embed
 
 
+def get_leaderboard_channel_id() -> Optional[int]:
+    """ห้องอันดับ: ค่าที่แอดมินตั้งด้วยคำสั่งมาก่อน ไม่งั้นใช้ LEADERBOARD_CHANNEL_ID จาก env
+    คืน None ถ้าไม่ได้ตั้งไว้หรือแอดมินสั่งปิดไว้"""
+    if get_setting("leaderboard_disabled") == "1":
+        return None
+    ch = get_setting("leaderboard_channel_id")
+    if ch:
+        return int(ch)
+    return LEADERBOARD_CHANNEL_ID
+
+
 async def update_leaderboard_message() -> str:
     """อัปเดต (แก้ไขข้อความเดิม) หรือโพสต์ข้อความอันดับ คืนข้อความสถานะ"""
-    ch_id = get_setting("leaderboard_channel_id")
+    ch_id = get_leaderboard_channel_id()
     if not ch_id:
-        return "ยังไม่ได้ตั้งห้องอันดับ"
+        return "ยังไม่ได้ตั้งห้องอันดับ (ตั้ง LEADERBOARD_CHANNEL_ID หรือใช้ /admin leaderboard_channel)"
     try:
         channel = bot.get_channel(int(ch_id)) or await bot.fetch_channel(int(ch_id))
     except discord.HTTPException:
@@ -441,10 +455,20 @@ async def update_leaderboard_message() -> str:
     return "โพสต์ข้อความใหม่แล้ว"
 
 
-@tasks.loop(time=dtime(hour=23, minute=30, tzinfo=TZ))
+LEADERBOARD_TIME = dtime(hour=23, minute=30, tzinfo=TZ)
+
+
+async def _scheduled_leaderboard_update():
+    status = await update_leaderboard_message()
+    if status.startswith(("อัปเดต", "โพสต์ข้อความใหม่")) and not status.startswith(("อัปเดตไม่สำเร็จ",)):
+        set_setting("leaderboard_last_date", datetime.now(TZ).strftime("%Y-%m-%d"))
+    print(f"[leaderboard] {status}")
+
+
+@tasks.loop(time=LEADERBOARD_TIME)
 async def daily_leaderboard():
     try:
-        print(f"[leaderboard] {await update_leaderboard_message()}")
+        await _scheduled_leaderboard_update()
     except Exception as e:  # กัน loop หยุดทำงานถ้ามีข้อผิดพลาด
         print(f"[leaderboard] error: {e!r}")
 
@@ -452,6 +476,14 @@ async def daily_leaderboard():
 @daily_leaderboard.before_loop
 async def _before_daily_leaderboard():
     await bot.wait_until_ready()
+    # ชดเชยกรณีบอทหลับ/รีสตาร์ทตอน 23:30 -> ถ้าเลยเวลาแล้วและวันนี้ยังไม่ได้อัปเดต ให้อัปเดตทันที
+    try:
+        now = datetime.now(TZ)
+        today = now.strftime("%Y-%m-%d")
+        if now.timetz().replace(tzinfo=None) >= LEADERBOARD_TIME.replace(tzinfo=None) and get_setting("leaderboard_last_date") != today:
+            await _scheduled_leaderboard_update()
+    except Exception as e:
+        print(f"[leaderboard] catch-up error: {e!r}")
 
 
 # ---------------------------------------------------------------- สำรองฐานข้อมูลขึ้น Discord
@@ -533,6 +565,25 @@ async def category_autocomplete(interaction: discord.Interaction, current: str):
 
 
 # ---------------------------------------------------------------- Player commands
+class NotRegistered(app_commands.CheckFailure):
+    pass
+
+
+def is_registered(user_id: int) -> bool:
+    return db.execute("SELECT 1 FROM players WHERE user_id=?", (user_id,)).fetchone() is not None
+
+
+def registered_only():
+    """บล็อกคนที่ไม่เคยใช้ /register ก่อนเริ่มทำคำสั่ง"""
+
+    async def predicate(interaction: discord.Interaction) -> bool:
+        if not is_registered(interaction.user.id):
+            raise NotRegistered()
+        return True
+
+    return app_commands.check(predicate)
+
+
 @bot.tree.command(name="register", description="ลงชื่อเข้าร่วมกิจกรรม")
 async def register(interaction: discord.Interaction):
     cur = db.execute("INSERT OR IGNORE INTO players (user_id) VALUES (?)", (interaction.user.id,))
@@ -547,6 +598,7 @@ async def register(interaction: discord.Interaction):
 @app_commands.describe(activity="ชื่อกิจกรรม", amount="จำนวนครั้ง/หน่วยที่ทำได้", proof="รูปหรือคลิปหลักฐาน")
 @app_commands.autocomplete(activity=activity_autocomplete)
 @app_commands.checks.cooldown(1, SUBMIT_COOLDOWN_SECONDS, key=lambda i: i.user.id)
+@registered_only()  # วางไว้ล่างสุด = เช็คก่อน cooldown (คนไม่ได้ลงชื่อจะไม่โดนนับคูลดาวน์)
 async def submit(
     interaction: discord.Interaction,
     activity: str,
@@ -555,7 +607,7 @@ async def submit(
 ):
     uid = interaction.user.id
 
-    if not db.execute("SELECT 1 FROM players WHERE user_id=?", (uid,)).fetchone():
+    if not is_registered(uid):  # กันซ้ำอีกชั้น
         await interaction.response.send_message("กรุณาลงชื่อก่อนด้วย /register", ephemeral=True)
         return
 
@@ -619,7 +671,7 @@ async def submit(
     )
 
 
-@bot.tree.command(name="mypoints", description="ดูคะแนนของฉัน (สัปดาห์นี้ / สะสม / แยกหมวด)")
+@bot.tree.command(name="mypoints", description="ดูคะแนนของฉัน (สัปดาห์นี้ / คะแนน ALL TIME HIGH / แยกหมวด)")
 async def mypoints(interaction: discord.Interaction):
     uid = interaction.user.id
     rows = db.execute(
@@ -643,7 +695,7 @@ async def mypoints(interaction: discord.Interaction):
     embed = discord.Embed(title="คะแนนของฉัน", colour=discord.Colour.blurple())
     embed.add_field(name="สัปดาห์นี้", value=fmt(user_total(uid, "week")))
     embed.add_field(name="สัปดาห์ที่แล้ว", value=fmt(user_total(uid, "lastweek")))
-    embed.add_field(name="สะสมทั้งหมด", value=fmt(user_total(uid, "all")))
+    embed.add_field(name="คะแนน ALL TIME HIGH", value=fmt(user_total(uid, "all")))
     embed.add_field(name="สัปดาห์นี้แยกหมวด", value="\n".join(week_lines), inline=False)
     embed.add_field(name="รอตรวจ", value=fmt(pending))
     embed.add_field(name="10 รายการล่าสุด", value="\n".join(history), inline=False)
@@ -809,7 +861,11 @@ async def adjust(
     reason: str = "",
     category: str = ADJUST_CATEGORY,
 ):
-    db.execute("INSERT OR IGNORE INTO players (user_id) VALUES (?)", (user.id,))
+    if points > 0 and not is_registered(user.id):
+        await interaction.response.send_message(
+            f"{user.mention} ยังไม่เคยใช้ /register จึงเพิ่มคะแนนให้ไม่ได้ (ให้เขาลงชื่อก่อน)", ephemeral=True
+        )
+        return
     db.execute(
         "INSERT INTO adjustments (user_id, points, reason, by_admin, category) VALUES (?,?,?,?,?)",
         (user.id, points, reason, interaction.user.id, category),
@@ -817,7 +873,7 @@ async def adjust(
     db.commit()
     await interaction.response.send_message(
         f"ปรับคะแนน {user.mention} {points:+g} | สัปดาห์นี้ {fmt(user_total(user.id, 'week'))} | "
-        f"สะสม {fmt(user_total(user.id))}",
+        f"คะแนน ALL TIME HIGH {fmt(user_total(user.id))}",
         ephemeral=True,
     )
 
@@ -927,7 +983,7 @@ async def history(interaction: discord.Interaction, user: discord.Member):
     embed = discord.Embed(
         title=f"ประวัติของ {user.display_name}",
         description=(
-            f"สัปดาห์นี้ **{fmt(user_total(user.id, 'week'))}** | สะสม **{fmt(user_total(user.id))}**\n\n"
+            f"สัปดาห์นี้ **{fmt(user_total(user.id, 'week'))}** | คะแนน ALL TIME HIGH **{fmt(user_total(user.id))}**\n\n"
             "**รายการส่งคะแนน (15 ล่าสุด)**\n" + "\n".join(sub_lines)
             + "\n\n**การปรับด้วยมือ (5 ล่าสุด)**\n" + "\n".join(adj_lines)
         ),
@@ -1034,6 +1090,7 @@ async def approve_cmd(interaction: discord.Interaction, submission_id: int):
 async def leaderboard_channel(interaction: discord.Interaction, channel: discord.TextChannel):
     await interaction.response.defer(ephemeral=True)
     set_setting("leaderboard_channel_id", channel.id)
+    del_setting("leaderboard_disabled")
     del_setting("leaderboard_message_id")
     status = await update_leaderboard_message()
     await interaction.followup.send(
@@ -1055,6 +1112,7 @@ async def leaderboard_refresh(interaction: discord.Interaction):
 async def leaderboard_off(interaction: discord.Interaction):
     del_setting("leaderboard_channel_id")
     del_setting("leaderboard_message_id")
+    set_setting("leaderboard_disabled", "1")  # ปิดจริง แม้จะตั้ง LEADERBOARD_CHANNEL_ID ไว้ใน env
     await interaction.response.send_message(
         "ปิดการอัปเดตอัตโนมัติแล้ว (ข้อความเดิมในห้องยังอยู่ ลบเองได้)", ephemeral=True
     )
@@ -1068,6 +1126,8 @@ bot.tree.add_command(admin)
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     if isinstance(error, app_commands.CommandOnCooldown):
         msg = f"ใจเย็นๆ รออีก {error.retry_after:.0f} วินาทีค่อยส่งใหม่"
+    elif isinstance(error, NotRegistered):
+        msg = "คุณยังไม่ได้ลงชื่อ กรุณาใช้ /register ก่อน แล้วค่อยส่งคะแนน"
     elif isinstance(error, app_commands.MissingPermissions):
         msg = "คุณไม่มีสิทธิ์ใช้คำสั่งนี้"
     else:
